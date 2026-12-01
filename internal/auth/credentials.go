@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/zalando/go-keyring"
@@ -16,7 +17,10 @@ const (
 	keyringTimeout = 3 * time.Second
 )
 
-var errKeyringTimeout = errors.New("keyring operation timed out")
+var (
+	errKeyringTimeout = errors.New("keyring operation timed out")
+	atomicRename      = os.Rename
+)
 
 // TokenSet holds OAuth tokens for a single environment.
 type TokenSet struct {
@@ -31,74 +35,183 @@ func (t *TokenSet) IsExpired() bool {
 	return time.Now().After(t.Expiry.Add(-30 * time.Second))
 }
 
-// LoadToken returns the stored token set for the given environment. It
-// checks the system keyring first, then the plaintext fallback file.
-// Returns (nil, nil) if no tokens are stored in either location.
-func LoadToken(environment string) (*TokenSet, error) {
-	if secret, err := keyringGet(keyringService, environment); err == nil {
+type StorageKind string
+
+const (
+	StorageNone    StorageKind = "none"
+	StorageKeyring StorageKind = "keyring"
+	StorageFile    StorageKind = "file"
+)
+
+type SaveOptions struct {
+	ProbeWhileSuspended bool
+}
+
+type SaveResult struct {
+	Kind             StorageKind
+	FellBack         bool
+	FallbackPath     string
+	PlaintextRemains bool
+	KeyringSuspended bool
+}
+
+type StorageStatus struct {
+	InUse         StorageKind
+	PlaintextCopy bool
+	Path          string
+	PendingKeys   int
+}
+
+type ClearResult struct {
+	FileEntryDeleted bool
+	PendingKeys      int
+}
+
+// PlaintextCredentialDeleteError identifies a fallback entry that could not be
+// deleted, so logout can report the affected path without claiming success.
+type PlaintextCredentialDeleteError struct {
+	Path string
+	Err  error
+}
+
+func (e *PlaintextCredentialDeleteError) Error() string {
+	return fmt.Sprintf("deleting plaintext credential entry from %s: %v", e.Path, e.Err)
+}
+
+func (e *PlaintextCredentialDeleteError) Unwrap() error { return e.Err }
+
+// LoadToken is lock-free and returns the backend the next request will use.
+func LoadToken(key string) (*TokenSet, StorageKind, error) {
+	return loadToken(key)
+}
+
+func loadToken(key string) (*TokenSet, StorageKind, error) {
+	if secret, err := keyringGet(keyringService, key); err == nil {
 		var tokens TokenSet
-		if jerr := json.Unmarshal([]byte(secret), &tokens); jerr != nil {
-			return nil, fmt.Errorf("parsing stored credentials: %w", jerr)
+		if err := json.Unmarshal([]byte(secret), &tokens); err != nil {
+			return nil, StorageNone, fmt.Errorf("parsing stored credentials: %w", err)
 		}
-		return &tokens, nil
+		return &tokens, StorageKeyring, nil
 	}
 
 	file, err := loadCredentialsFile()
 	if err != nil {
-		return nil, fmt.Errorf("reading fallback credentials: %w", err)
+		return nil, StorageNone, fmt.Errorf("reading fallback credentials: %w", err)
 	}
-	tokens := file[environment]
+	tokens := file[key]
 	if tokens == nil {
-		return nil, nil
+		return nil, StorageNone, nil
 	}
-	return tokens, nil
+	return tokens, StorageFile, nil
 }
 
-// SaveToken persists tokens for the given environment. It tries the system
-// keyring first; if that fails or times out, it writes to a plaintext file
-// at ~/.config/mercury/credentials.json with 0600 permissions. The returned
-// bool is true when the plaintext fallback was used.
-func SaveToken(environment string, tokens *TokenSet) (insecure bool, err error) {
+// InspectStorage reports every known location for a key without taking the store lock.
+func InspectStorage(key string) (StorageStatus, error) {
+	path, err := CredentialsPath()
+	if err != nil {
+		return StorageStatus{}, err
+	}
+	file, err := loadCredentialsFile()
+	if err != nil {
+		return StorageStatus{}, fmt.Errorf("reading fallback credentials: %w", err)
+	}
+	status := StorageStatus{Path: path, PlaintextCopy: file[key] != nil}
+
+	if secret, err := keyringGet(keyringService, key); err == nil {
+		var tokens TokenSet
+		if err := json.Unmarshal([]byte(secret), &tokens); err != nil {
+			return StorageStatus{}, fmt.Errorf("parsing stored credentials: %w", err)
+		}
+		status.InUse = StorageKeyring
+	} else if status.PlaintextCopy {
+		status.InUse = StorageFile
+	} else {
+		status.InUse = StorageNone
+	}
+	return status, nil
+}
+
+// SaveToken locks the store once and saves one token set.
+func SaveToken(key string, tokens *TokenSet, opts SaveOptions) (SaveResult, error) {
+	var result SaveResult
+	err := WithStore(func(tx *StoreTx) error {
+		var err error
+		result, err = tx.SaveToken(key, tokens, opts)
+		return err
+	})
+	return result, err
+}
+
+// ClearToken locks the store once and removes a token from every current backend.
+func ClearToken(key string) (ClearResult, error) {
+	var result ClearResult
+	err := WithStore(func(tx *StoreTx) error {
+		var err error
+		result, err = tx.ClearToken(key)
+		return err
+	})
+	return result, err
+}
+
+// StoreTx exposes helpers that require WithStore's lock and never reacquire it.
+type StoreTx struct{ locked struct{} }
+
+func (tx *StoreTx) LoadToken(key string) (*TokenSet, StorageKind, error) {
+	return loadToken(key)
+}
+
+func (tx *StoreTx) SaveToken(key string, tokens *TokenSet, _ SaveOptions) (SaveResult, error) {
 	data, err := json.Marshal(tokens)
 	if err != nil {
-		return false, err
+		return SaveResult{}, err
 	}
 
-	if kerr := keyringSet(keyringService, environment, string(data)); kerr == nil {
-		// Keyring write succeeded — clean up any stale plaintext entry so
-		// keyring is unambiguously the source of truth.
-		_ = clearCredentialsFileEntry(environment)
-		return false, nil
+	path, pathErr := CredentialsPath()
+	if err := keyringSet(keyringService, key, string(data)); err == nil {
+		result := SaveResult{Kind: StorageKeyring}
+		if pathErr != nil {
+			result.PlaintextRemains = true
+			return result, nil
+		}
+		if _, err := clearCredentialsFileEntry(key); err != nil {
+			result.PlaintextRemains = true
+			result.FallbackPath = path
+		}
+		return result, nil
 	}
 
-	// Keyring write failed — best-effort purge of any prior keyring entry so
-	// a successful keyringGet later can't shadow the fresh fallback value.
-	_ = keyringDelete(keyringService, environment)
+	// Preserve today's precedence rule: a failed keyring write must not leave
+	// an older keyring value shadowing the fresh fallback token.
+	_ = keyringDelete(keyringService, key)
 
 	file, err := loadCredentialsFile()
 	if err != nil {
-		return false, fmt.Errorf("reading fallback credentials: %w", err)
+		return SaveResult{}, fmt.Errorf("reading fallback credentials: %w", err)
 	}
-	file[environment] = tokens
+	file[key] = tokens
 	if err := saveCredentialsFile(file); err != nil {
-		return false, fmt.Errorf("writing fallback credentials: %w", err)
+		return SaveResult{}, fmt.Errorf("writing fallback credentials: %w", err)
 	}
-	return true, nil
+	if pathErr != nil {
+		return SaveResult{}, pathErr
+	}
+	return SaveResult{Kind: StorageFile, FellBack: true, FallbackPath: path}, nil
 }
 
-// ClearToken removes stored tokens for the given environment from both the
-// keyring and the plaintext fallback. A missing keyring entry is not an
-// error; other keyring failures propagate so a failed logout does not look
-// successful while the tokens remain readable on the next LoadToken.
-func ClearToken(environment string) error {
+func (tx *StoreTx) ClearToken(key string) (ClearResult, error) {
+	result := ClearResult{}
 	var errs []error
-	if err := keyringDelete(keyringService, environment); err != nil && !errors.Is(err, keyring.ErrNotFound) {
+	if err := keyringDelete(keyringService, key); err != nil && !errors.Is(err, keyring.ErrNotFound) {
 		errs = append(errs, fmt.Errorf("clearing keyring credentials: %w", err))
 	}
-	if err := clearCredentialsFileEntry(environment); err != nil {
-		errs = append(errs, fmt.Errorf("clearing fallback credentials: %w", err))
+
+	deleted, err := clearCredentialsFileEntry(key)
+	result.FileEntryDeleted = deleted
+	if err != nil {
+		path, _ := CredentialsPath()
+		errs = append(errs, &PlaintextCredentialDeleteError{Path: path, Err: err})
 	}
-	return errors.Join(errs...)
+	return result, errors.Join(errs...)
 }
 
 // Timeouts protect against Secret Service / kwalletd hangs on Linux.
@@ -173,6 +286,11 @@ func loadCredentialsFile() (credentialsFile, error) {
 		}
 		return nil, err
 	}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0077 != 0 {
+			fmt.Fprintf(stderr, "Warning: credentials file %s has permissions %04o; expected 0600.\n", path, info.Mode().Perm())
+		}
+	}
 	var file credentialsFile
 	if err := json.Unmarshal(data, &file); err != nil {
 		return nil, err
@@ -194,24 +312,66 @@ func saveCredentialsFile(file credentialsFile) error {
 		}
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0600)
+	return writeFileAtomic(path, data, 0600)
 }
 
-func clearCredentialsFileEntry(environment string) error {
-	file, err := loadCredentialsFile()
+func writeFileAtomic(path string, data []byte, mode os.FileMode) (err error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		return err
+	}
+
+	temp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
 	if err != nil {
 		return err
 	}
-	if _, ok := file[environment]; !ok {
-		return nil
+	tempPath := temp.Name()
+	defer func() {
+		_ = temp.Close()
+		if err != nil {
+			_ = os.Remove(tempPath)
+		}
+	}()
+
+	if err = temp.Chmod(mode); err != nil {
+		return err
 	}
-	delete(file, environment)
-	return saveCredentialsFile(file)
+	if _, err = temp.Write(data); err != nil {
+		return err
+	}
+	if err = temp.Sync(); err != nil {
+		return err
+	}
+	if err = temp.Close(); err != nil {
+		return err
+	}
+	if err = atomicRename(tempPath, path); err != nil {
+		return err
+	}
+	if err = os.Chmod(path, mode); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
+}
+
+func clearCredentialsFileEntry(key string) (bool, error) {
+	file, err := loadCredentialsFile()
+	if err != nil {
+		return false, err
+	}
+	if _, ok := file[key]; !ok {
+		return true, nil
+	}
+	delete(file, key)
+	if err := saveCredentialsFile(file); err != nil {
+		return false, err
+	}
+	return true, nil
 }

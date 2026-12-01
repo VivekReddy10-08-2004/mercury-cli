@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -15,7 +16,6 @@ var (
 	authDim   = lipgloss.NewStyle().Foreground(colorDim)
 	authValue = lipgloss.NewStyle().Foreground(colorLight)
 	authRule  = lipgloss.NewStyle().Foreground(colorFrame)
-	authWarn  = lipgloss.NewStyle().Foreground(lipgloss.Color("215")).Bold(true)
 )
 
 var authLogin = cli.Command{
@@ -51,23 +51,17 @@ func handleLogin(ctx context.Context, cmd *cli.Command) error {
 		return fmt.Errorf("login failed: %w", err)
 	}
 
-	insecure, err := auth.SaveToken(environment, tokens)
+	result, err := auth.SaveToken(environment, tokens, auth.SaveOptions{ProbeWhileSuspended: true})
 	if err != nil {
 		return fmt.Errorf("saving credentials: %w", err)
 	}
+	printSaveWarning(environment, result)
 
 	fmt.Fprintln(os.Stderr)
 	fmt.Fprintln(os.Stderr, authRule.Render("  ──── ")+authTitle.Render("Logged in")+authRule.Render(" ────"))
 	fmt.Fprintln(os.Stderr)
 	fmt.Fprintln(os.Stderr, "  "+authDim.Render("  Environment  ")+authValue.Render(environment))
 	fmt.Fprintln(os.Stderr, "  "+authDim.Render("  Expires      ")+authValue.Render(tokens.Expiry.Local().Format("Jan 02, 2006 3:04 PM")))
-	if insecure {
-		path, _ := auth.CredentialsPath()
-		fmt.Fprintln(os.Stderr, "  "+authDim.Render("  Storage      ")+authWarn.Render("plaintext file")+authDim.Render(" — system keyring unavailable"))
-		if path != "" {
-			fmt.Fprintln(os.Stderr, "  "+authDim.Render("               "+path))
-		}
-	}
 	fmt.Fprintln(os.Stderr)
 
 	return nil
@@ -76,7 +70,7 @@ func handleLogin(ctx context.Context, cmd *cli.Command) error {
 func handleLogout(ctx context.Context, cmd *cli.Command) error {
 	environment := auth.ResolveEnvironment(cmd)
 
-	if tokens, _ := auth.LoadToken(environment); tokens != nil {
+	if tokens, _, _ := auth.LoadToken(environment); tokens != nil {
 		config := auth.DefaultOAuthConfig(environment)
 		token, hint := tokens.RefreshToken, "refresh_token"
 		if token == "" {
@@ -91,15 +85,24 @@ func handleLogout(ctx context.Context, cmd *cli.Command) error {
 		}
 	}
 
-	if err := auth.ClearToken(environment); err != nil {
-		return fmt.Errorf("clearing credentials: %w", err)
+	result, err := auth.ClearToken(environment)
+	if err != nil {
+		return formatLogoutClearError(environment, err)
 	}
 
-	fmt.Fprintln(os.Stderr)
-	fmt.Fprintln(os.Stderr, authDim.Render("  Logged out of Mercury")+authValue.Render(" ("+environment+")")+authDim.Render("."))
-	fmt.Fprintln(os.Stderr)
+	if result.PendingKeys == 0 {
+		fmt.Fprintf(os.Stderr, "Logged out (%s). Local credentials were deleted.\n", auth.CredentialLabel(environment))
+	}
 
 	return nil
+}
+
+func formatLogoutClearError(environment string, err error) error {
+	var plaintextErr *auth.PlaintextCredentialDeleteError
+	if errors.As(err, &plaintextErr) {
+		return fmt.Errorf("Logout failed (%s): could not delete the plaintext credential entry from %s. Logout did not complete; retry it", auth.CredentialLabel(environment), plaintextErr.Path)
+	}
+	return fmt.Errorf("logout failed (%s): %w. Logout did not complete; retry it", auth.CredentialLabel(environment), err)
 }
 
 func envTokenStatus(tokens *auth.TokenSet) string {
@@ -116,13 +119,21 @@ func envTokenStatus(tokens *auth.TokenSet) string {
 }
 
 func handleStatus(ctx context.Context, cmd *cli.Command) error {
-	prod, err := auth.LoadToken("production")
+	prod, _, err := auth.LoadToken("production")
 	if err != nil {
 		return fmt.Errorf("loading credentials: %w", err)
 	}
-	sandbox, err := auth.LoadToken("sandbox")
+	sandbox, _, err := auth.LoadToken("sandbox")
 	if err != nil {
 		return fmt.Errorf("loading credentials: %w", err)
+	}
+	prodStorage, err := auth.InspectStorage("production")
+	if err != nil {
+		return fmt.Errorf("inspecting production credentials: %w", err)
+	}
+	sandboxStorage, err := auth.InspectStorage("sandbox")
+	if err != nil {
+		return fmt.Errorf("inspecting sandbox credentials: %w", err)
 	}
 
 	fmt.Fprintln(os.Stderr)
@@ -133,9 +144,34 @@ func handleStatus(ctx context.Context, cmd *cli.Command) error {
 		fmt.Fprintln(os.Stderr, "  "+authDim.Render("  API Key      ")+authValue.Render("set (takes precedence)"))
 	}
 
-	fmt.Fprintln(os.Stderr, "  "+authDim.Render("  Production   ")+authValue.Render(envTokenStatus(prod)))
-	fmt.Fprintln(os.Stderr, "  "+authDim.Render("  Sandbox      ")+authValue.Render(envTokenStatus(sandbox)))
+	printEnvironmentStatus("Production", prod, prodStorage)
+	printEnvironmentStatus("Sandbox", sandbox, sandboxStorage)
 	fmt.Fprintln(os.Stderr)
 
 	return nil
+}
+
+func printSaveWarning(environment string, result auth.SaveResult) {
+	label := auth.CredentialLabel(environment)
+	if result.FellBack {
+		fmt.Fprintf(os.Stderr, "Warning: keyring unavailable; saved %s in plaintext to %s.\n", label, result.FallbackPath)
+	} else if result.PlaintextRemains {
+		fmt.Fprintf(os.Stderr, "Warning: saved %s to the keyring, but an older plaintext copy remains in %s.\n", label, result.FallbackPath)
+	}
+}
+
+func printEnvironmentStatus(environment string, tokens *auth.TokenSet, storage auth.StorageStatus) {
+	value := envTokenStatus(tokens)
+	switch storage.InUse {
+	case auth.StorageKeyring:
+		value += " — keyring"
+	case auth.StorageFile:
+		value += " — plaintext file"
+	}
+	fmt.Fprintln(os.Stderr, "  "+authDim.Render(fmt.Sprintf("  %-13s", environment))+authValue.Render(value))
+	if storage.InUse == auth.StorageFile {
+		fmt.Fprintln(os.Stderr, "  "+authDim.Render("               "+storage.Path))
+	} else if storage.PlaintextCopy {
+		fmt.Fprintln(os.Stderr, "  "+authDim.Render("               + plaintext copy in "+storage.Path))
+	}
 }

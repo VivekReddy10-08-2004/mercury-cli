@@ -67,7 +67,47 @@ func TestGetToken_SaveFailureWarnsOnStderr(t *testing.T) {
 	})
 
 	require.Empty(t, stdout)
-	require.Contains(t, stderrOutput.String(), "Warning: could not save refreshed credentials: reading fallback credentials: credentials path unavailable")
+	require.Contains(t, stderrOutput.String(), "Warning: could not save refreshed credentials: locating credential store: credentials path unavailable")
+}
+
+func TestGetToken_FallbackSaveWarnsOnceOnStderr(t *testing.T) {
+	tempDir := setupIsolatedStorage(t)
+	tokens := sampleTokens()
+	tokens.Expiry = time.Now().Add(-time.Minute)
+	seedFallbackFile(t, tempDir, credentialsFile{"production": tokens})
+	keyring.MockInitWithError(errors.New("keyring unavailable"))
+
+	previousTransport := http.DefaultClient.Transport
+	http.DefaultClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`{
+				"access_token": "new-access-token",
+				"refresh_token": "new-refresh-token",
+				"token_type": "Bearer",
+				"expires_in": 3600
+			}`)),
+		}, nil
+	})
+	t.Cleanup(func() { http.DefaultClient.Transport = previousTransport })
+
+	var stderrOutput bytes.Buffer
+	previousStderr := stderr
+	stderr = &stderrOutput
+	t.Cleanup(func() { stderr = previousStderr })
+
+	stdout := captureStdout(t, func() {
+		accessToken, err := GetToken("production")
+		require.NoError(t, err)
+		require.Equal(t, "new-access-token", accessToken)
+	})
+
+	require.Empty(t, stdout)
+	require.Equal(t,
+		"Warning: keyring unavailable; saved production credentials in plaintext to "+filepath.Join(tempDir, "credentials.json")+".\n",
+		stderrOutput.String(),
+	)
 }
 
 func captureStdout(t *testing.T, fn func()) string {

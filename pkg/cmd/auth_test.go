@@ -30,7 +30,7 @@ func TestHandleLogout_ReportsRevocationFailureAndClearsCredentials(t *testing.T)
 	})
 
 	require.Contains(t, stderr, "Warning: could not revoke the session on Mercury (revoke returned 503: unavailable). The server session may still be usable until the refresh token expires.\n")
-	loaded, err := auth.LoadToken("production")
+	loaded, _, err := auth.LoadToken("production")
 	require.NoError(t, err)
 	require.Nil(t, loaded)
 }
@@ -43,7 +43,54 @@ func TestHandleLogout_ReportsSuccessfulRevocation(t *testing.T) {
 	})
 
 	require.Contains(t, stderr, "Revocation requested.\n")
+	require.Contains(t, stderr, "Logged out (production credentials). Local credentials were deleted.\n")
 	require.NotContains(t, strings.ToLower(stderr), "revoked")
+}
+
+func TestPrintSaveWarning_ExactOutcomes(t *testing.T) {
+	path := "/tmp/credentials.json"
+
+	fallback := captureStderr(t, func() {
+		printSaveWarning("production", auth.SaveResult{FellBack: true, FallbackPath: path})
+	})
+	require.Equal(t, "Warning: keyring unavailable; saved production credentials in plaintext to /tmp/credentials.json.\n", fallback)
+
+	remains := captureStderr(t, func() {
+		printSaveWarning("sandbox", auth.SaveResult{PlaintextRemains: true, FallbackPath: path})
+	})
+	require.Equal(t, "Warning: saved sandbox credentials to the keyring, but an older plaintext copy remains in /tmp/credentials.json.\n", remains)
+
+	quiet := captureStderr(t, func() {
+		printSaveWarning("production", auth.SaveResult{Kind: auth.StorageKeyring})
+	})
+	require.Empty(t, quiet)
+}
+
+func TestPrintEnvironmentStatus_ShowsStorageCopies(t *testing.T) {
+	tokens := &auth.TokenSet{}
+	path := "/tmp/credentials.json"
+
+	fileOutput := captureStderr(t, func() {
+		printEnvironmentStatus("Production", tokens, auth.StorageStatus{InUse: auth.StorageFile, PlaintextCopy: true, Path: path})
+	})
+	require.Contains(t, fileOutput, "plaintext file")
+	require.Contains(t, fileOutput, path)
+
+	dualOutput := captureStderr(t, func() {
+		printEnvironmentStatus("Production", tokens, auth.StorageStatus{InUse: auth.StorageKeyring, PlaintextCopy: true, Path: path})
+	})
+	require.Contains(t, dualOutput, "keyring")
+	require.Contains(t, dualOutput, "+ plaintext copy in "+path)
+}
+
+func TestFormatLogoutClearError_PlaintextEntry(t *testing.T) {
+	err := formatLogoutClearError("production", &auth.PlaintextCredentialDeleteError{
+		Path: "/tmp/credentials.json",
+		Err:  fmt.Errorf("read-only filesystem"),
+	})
+
+	require.EqualError(t, err, "Logout failed (production credentials): could not delete the plaintext credential entry from /tmp/credentials.json. Logout did not complete; retry it")
+	require.NotContains(t, err.Error(), "Local credentials were deleted")
 }
 
 func setupLogoutTest(t *testing.T, status int, body string) {
@@ -55,7 +102,7 @@ func setupLogoutTest(t *testing.T, status int, body string) {
 		AccessToken:  "access-token",
 		RefreshToken: "refresh-token",
 		TokenType:    "Bearer",
-	})
+	}, auth.SaveOptions{})
 	require.NoError(t, err)
 
 	previousTransport := http.DefaultClient.Transport

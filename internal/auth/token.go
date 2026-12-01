@@ -21,7 +21,7 @@ var stderr io.Writer = os.Stderr
 // Returns ("", nil) if no credentials are stored (no-op — the API will return 401).
 // Automatically refreshes expired tokens when a refresh token is available.
 func GetToken(environment string) (string, error) {
-	tokens, err := LoadToken(environment)
+	tokens, _, err := LoadToken(environment)
 	if err != nil {
 		return "", fmt.Errorf("loading credentials: %w", err)
 	}
@@ -34,7 +34,7 @@ func GetToken(environment string) (string, error) {
 	}
 
 	if tokens.RefreshToken == "" {
-		_ = ClearToken(environment)
+		_, _ = ClearToken(environment)
 		return "", fmt.Errorf("session expired, please run 'mercury login' to re-authenticate")
 	}
 
@@ -47,13 +47,17 @@ func GetToken(environment string) (string, error) {
 	defer cancel()
 	newTokens, err := RefreshToken(ctx, config, tokens.RefreshToken)
 	if err != nil {
-		_ = ClearToken(environment)
+		_, _ = ClearToken(environment)
 		return "", fmt.Errorf("session expired (refresh failed: %v), please run 'mercury login' to re-authenticate", err)
 	}
 
-	if _, err := SaveToken(environment, newTokens); err != nil {
+	if result, err := SaveToken(environment, newTokens, SaveOptions{}); err != nil {
 		// Non-fatal — we still have the new token in memory.
 		fmt.Fprintf(stderr, "Warning: could not save refreshed credentials: %v\n", err)
+	} else if result.FellBack {
+		fmt.Fprintf(stderr, "Warning: keyring unavailable; saved %s in plaintext to %s.\n", CredentialLabel(environment), result.FallbackPath)
+	} else if result.PlaintextRemains {
+		fmt.Fprintf(stderr, "Warning: saved %s to the keyring, but an older plaintext copy remains in %s.\n", CredentialLabel(environment), result.FallbackPath)
 	}
 
 	return newTokens.AccessToken, nil
