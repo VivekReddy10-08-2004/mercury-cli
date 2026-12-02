@@ -48,6 +48,38 @@ func TestRefreshToken_PreservesRefreshTokenWhenServerOmitsIt(t *testing.T) {
 		"when the server omits refresh_token, the client must reuse the original (RFC 6749 §6)")
 }
 
+func TestRefreshToken_ReturnsTypedOAuthError(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"refresh token was rejected"}`))
+	}))
+	defer server.Close()
+
+	_, err := RefreshToken(context.Background(), &OAuthConfig{ClientID: "test", TokenURL: server.URL}, "refresh")
+	var oauthErr *OAuthError
+	require.ErrorAs(t, err, &oauthErr)
+	assert.Equal(t, "invalid_grant", oauthErr.Code)
+	assert.Equal(t, "refresh token was rejected", oauthErr.Description)
+	assert.Equal(t, http.StatusBadRequest, oauthErr.HTTPStatus)
+}
+
+func TestOAuthConfigForRejectsUnknownEnvironment(t *testing.T) {
+	t.Parallel()
+
+	production, err := OAuthConfigFor("production")
+	require.NoError(t, err)
+	assert.Equal(t, ProductionOAuthClientID, production.ClientID)
+
+	sandbox, err := OAuthConfigFor("sandbox")
+	require.NoError(t, err)
+	assert.Equal(t, SandboxOAuthClientID, sandbox.ClientID)
+
+	_, err = OAuthConfigFor("staging")
+	require.EqualError(t, err, `unknown Mercury environment "staging"`)
+}
+
 func TestFriendlyOAuthError(t *testing.T) {
 	t.Parallel()
 

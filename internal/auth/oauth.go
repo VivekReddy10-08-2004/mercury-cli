@@ -43,8 +43,8 @@ type OAuthConfig struct {
 	RevokeURL string
 }
 
-// DefaultOAuthConfig returns the OAuth configuration for the given environment.
-func DefaultOAuthConfig(environment string) *OAuthConfig {
+// OAuthConfigFor returns the OAuth configuration for a known environment.
+func OAuthConfigFor(environment string) (*OAuthConfig, error) {
 	switch environment {
 	case "sandbox":
 		return &OAuthConfig{
@@ -52,15 +52,31 @@ func DefaultOAuthConfig(environment string) *OAuthConfig {
 			AuthURL:   SandboxAuthURL,
 			TokenURL:  SandboxTokenURL,
 			RevokeURL: SandboxRevokeURL,
-		}
-	default:
+		}, nil
+	case "production":
 		return &OAuthConfig{
 			ClientID:  ProductionOAuthClientID,
 			AuthURL:   ProductionAuthURL,
 			TokenURL:  ProductionTokenURL,
 			RevokeURL: ProductionRevokeURL,
-		}
+		}, nil
+	default:
+		return nil, fmt.Errorf("unknown Mercury environment %q", environment)
 	}
+}
+
+// OAuthError is an error response from an OAuth token endpoint.
+type OAuthError struct {
+	Code        string
+	Description string
+	HTTPStatus  int
+}
+
+func (e *OAuthError) Error() string {
+	if e.Description == "" {
+		return fmt.Sprintf("token error: %s", e.Code)
+	}
+	return fmt.Sprintf("token error: %s - %s", e.Code, e.Description)
 }
 
 // Login performs the OAuth Authorization Code + PKCE flow.
@@ -315,7 +331,11 @@ func doTokenRequest(ctx context.Context, tokenURL string, data url.Values, fallb
 	}
 
 	if tok.Error != "" {
-		return nil, fmt.Errorf("token error: %s - %s", tok.Error, tok.ErrorDesc)
+		return nil, &OAuthError{Code: tok.Error, Description: tok.ErrorDesc, HTTPStatus: resp.StatusCode}
+	}
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("token endpoint returned %s", resp.Status)
 	}
 
 	if tok.AccessToken == "" {

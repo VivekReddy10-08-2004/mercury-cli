@@ -41,7 +41,10 @@ var authStatus = cli.Command{
 
 func handleLogin(ctx context.Context, cmd *cli.Command) error {
 	environment := auth.ResolveEnvironment(cmd)
-	config := auth.DefaultOAuthConfig(environment)
+	config, err := auth.OAuthConfigFor(environment)
+	if err != nil {
+		return err
+	}
 
 	fmt.Fprintln(os.Stderr)
 	fmt.Fprintln(os.Stderr, authDim.Render("  Opening browser to log in to Mercury")+authValue.Render(" ("+environment+")")+authDim.Render("..."))
@@ -71,7 +74,10 @@ func handleLogout(ctx context.Context, cmd *cli.Command) error {
 	environment := auth.ResolveEnvironment(cmd)
 
 	if tokens, _, _ := auth.LoadToken(environment); tokens != nil {
-		config := auth.DefaultOAuthConfig(environment)
+		config, err := auth.OAuthConfigFor(environment)
+		if err != nil {
+			return err
+		}
 		token, hint := tokens.RefreshToken, "refresh_token"
 		if token == "" {
 			token, hint = tokens.AccessToken, "access_token"
