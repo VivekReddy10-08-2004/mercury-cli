@@ -286,7 +286,6 @@ func TestSaveToken_ReportsPlaintextCopyWhenCleanupFails(t *testing.T) {
 
 func TestClearToken_PlaintextFailureLeavesEntryLoadable(t *testing.T) {
 	tempDir := setupIsolatedStorage(t)
-	keyring.MockInitWithError(errors.New("keyring unavailable"))
 	seedFallbackFile(t, tempDir, credentialsFile{
 		"production": sampleTokens(),
 		"sandbox":    sampleTokens(),
@@ -307,6 +306,21 @@ func TestClearToken_PlaintextFailureLeavesEntryLoadable(t *testing.T) {
 	require.NoError(t, loadErr)
 	require.Equal(t, StorageFile, kind)
 	require.NotNil(t, loaded)
+}
+
+func TestClearToken_KeyringFailureLeavesPlaintextUntouched(t *testing.T) {
+	tempDir := setupIsolatedStorage(t)
+	seedFallbackFile(t, tempDir, credentialsFile{"production": sampleTokens()})
+	previousDelete := keyringDeleteCall
+	keyringDeleteCall = func(string, string) error { return errors.New("delete failed") }
+	t.Cleanup(func() { keyringDeleteCall = previousDelete })
+
+	result, err := ClearToken("production")
+	require.ErrorContains(t, err, "delete failed")
+	require.False(t, result.FileEntryDeleted)
+	file, loadErr := loadCredentialsFile()
+	require.NoError(t, loadErr)
+	require.NotNil(t, file["production"])
 }
 
 func TestInspectStorage_ReportsEveryCopyWithoutLocking(t *testing.T) {

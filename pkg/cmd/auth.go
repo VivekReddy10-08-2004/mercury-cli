@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/MercuryTechnologies/mercury-cli/internal/auth"
 	"github.com/charmbracelet/lipgloss"
@@ -98,6 +99,8 @@ func handleLogout(ctx context.Context, cmd *cli.Command) error {
 
 	if result.PendingKeys == 0 {
 		fmt.Fprintf(os.Stderr, "Logged out (%s). Local credentials were deleted.\n", auth.CredentialLabel(environment))
+	} else {
+		fmt.Fprintf(os.Stderr, "Logged out (%s), but cleanup of %d keyring entries is still pending; they may still hold the token until a later command deletes them.\n", auth.CredentialLabel(environment), result.PendingKeys)
 	}
 
 	return nil
@@ -152,6 +155,13 @@ func handleStatus(ctx context.Context, cmd *cli.Command) error {
 
 	printEnvironmentStatus("Production", prod, prodStorage)
 	printEnvironmentStatus("Sandbox", sandbox, sandboxStorage)
+	suspension := prodStorage
+	if !suspension.KeyringSuspended {
+		suspension = sandboxStorage
+	}
+	if suspension.KeyringSuspended {
+		fmt.Fprintf(os.Stderr, "  Keyring timed out %d times; not retrying until %s. Credentials are being saved in plaintext to %s.\n", suspension.ConsecutiveTimeouts, suspension.SuspendedUntil.Local().Format(time.RFC3339), suspension.Path)
+	}
 	fmt.Fprintln(os.Stderr)
 
 	return nil
@@ -159,7 +169,9 @@ func handleStatus(ctx context.Context, cmd *cli.Command) error {
 
 func printSaveWarning(environment string, result auth.SaveResult) {
 	label := auth.CredentialLabel(environment)
-	if result.FellBack {
+	if result.KeyringSuspended {
+		fmt.Fprintf(os.Stderr, "Warning: keyring timed out %d times; not retrying the keyring until %s. Credentials are being saved in plaintext to %s.\n", result.ConsecutiveTimeouts, result.SuspendedUntil.Local().Format(time.RFC3339), result.FallbackPath)
+	} else if result.FellBack {
 		fmt.Fprintf(os.Stderr, "Warning: keyring unavailable; saved %s in plaintext to %s.\n", label, result.FallbackPath)
 	} else if result.PlaintextRemains {
 		fmt.Fprintf(os.Stderr, "Warning: saved %s to the keyring, but an older plaintext copy remains in %s.\n", label, result.FallbackPath)
@@ -179,5 +191,8 @@ func printEnvironmentStatus(environment string, tokens *auth.TokenSet, storage a
 		fmt.Fprintln(os.Stderr, "  "+authDim.Render("               "+storage.Path))
 	} else if storage.PlaintextCopy {
 		fmt.Fprintln(os.Stderr, "  "+authDim.Render("               + plaintext copy in "+storage.Path))
+	}
+	if storage.PendingKeys > 0 {
+		fmt.Fprintf(os.Stderr, "  %d retired keyring entries may still hold older tokens.\n", storage.PendingKeys)
 	}
 }

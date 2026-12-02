@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MercuryTechnologies/mercury-cli/internal/auth"
 	"github.com/stretchr/testify/require"
@@ -60,6 +61,18 @@ func TestPrintSaveWarning_ExactOutcomes(t *testing.T) {
 	})
 	require.Equal(t, "Warning: saved sandbox credentials to the keyring, but an older plaintext copy remains in /tmp/credentials.json.\n", remains)
 
+	suspendedUntil := time.Date(2026, 12, 1, 21, 0, 0, 0, time.Local)
+	suspended := captureStderr(t, func() {
+		printSaveWarning("production", auth.SaveResult{
+			FellBack:            true,
+			FallbackPath:        path,
+			KeyringSuspended:    true,
+			SuspendedUntil:      suspendedUntil,
+			ConsecutiveTimeouts: 3,
+		})
+	})
+	require.Equal(t, fmt.Sprintf("Warning: keyring timed out 3 times; not retrying the keyring until %s. Credentials are being saved in plaintext to /tmp/credentials.json.\n", suspendedUntil.Local().Format(time.RFC3339)), suspended)
+
 	quiet := captureStderr(t, func() {
 		printSaveWarning("production", auth.SaveResult{Kind: auth.StorageKeyring})
 	})
@@ -81,6 +94,11 @@ func TestPrintEnvironmentStatus_ShowsStorageCopies(t *testing.T) {
 	})
 	require.Contains(t, dualOutput, "keyring")
 	require.Contains(t, dualOutput, "+ plaintext copy in "+path)
+
+	pendingOutput := captureStderr(t, func() {
+		printEnvironmentStatus("Production", tokens, auth.StorageStatus{PendingKeys: 2})
+	})
+	require.Contains(t, pendingOutput, "2 retired keyring entries may still hold older tokens.")
 }
 
 func TestFormatLogoutClearError_PlaintextEntry(t *testing.T) {
