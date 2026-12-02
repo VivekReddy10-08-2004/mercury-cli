@@ -3,10 +3,12 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +48,34 @@ func TestHandleLogout_ReportsSuccessfulRevocation(t *testing.T) {
 	require.Contains(t, stderr, "Revocation requested.\n")
 	require.Contains(t, stderr, "Logged out (production credentials). Local credentials were deleted.\n")
 	require.NotContains(t, strings.ToLower(stderr), "revoked")
+}
+
+func TestHandleLogout_ReportsPendingKeyringCleanup(t *testing.T) {
+	setupLogoutTest(t, http.StatusOK, "")
+	// A suspended keyring makes logout retire the key without deleting it.
+	statePath := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "mercury", "keyring-state.json")
+	suspendedUntil := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	require.NoError(t, os.WriteFile(statePath, []byte(`{"version":1,"keys":{"production":{"gen":0}},"consecutive_timeouts":3,"suspended_until":"`+suspendedUntil+`"}`), 0600))
+
+	stderr := captureStderr(t, func() {
+		require.NoError(t, handleLogout(context.Background(), &cli.Command{}))
+	})
+
+	require.Contains(t, stderr, "Logged out (production credentials), but cleanup of 1 keyring entries is still pending; they may still hold the token until a later command deletes them.\n")
+	require.NotContains(t, stderr, "Local credentials were deleted")
+}
+
+func TestHandleLogout_KeyringDeleteErrorFails(t *testing.T) {
+	setupLogoutTest(t, http.StatusOK, "")
+	keyring.MockInitWithError(errors.New("keyring locked"))
+
+	var err error
+	stderr := captureStderr(t, func() {
+		err = handleLogout(context.Background(), &cli.Command{})
+	})
+
+	require.EqualError(t, err, "logout failed (production credentials): clearing keyring credentials: keyring locked. Logout did not complete; retry it")
+	require.NotContains(t, stderr, "Local credentials were deleted")
 }
 
 func TestPrintSaveWarning_ExactOutcomes(t *testing.T) {

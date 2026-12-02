@@ -212,14 +212,9 @@ func TestIntentWriteFailureDoesNotCallKeyring(t *testing.T) {
 	}
 	keyringStateRename = func(string, string) error { return errors.New("state disk full") }
 
-	result, err := SaveToken("production", sampleTokens(), SaveOptions{})
-	require.NoError(t, err)
-	require.True(t, result.FellBack)
+	_, err := SaveToken("production", sampleTokens(), SaveOptions{})
+	require.ErrorContains(t, err, "recording keyring intent")
 	require.Zero(t, calls.Load())
-	loaded, kind, err := LoadToken("production")
-	require.NoError(t, err)
-	require.Equal(t, StorageFile, kind)
-	require.NotNil(t, loaded)
 }
 
 func TestFailedRetirementLeavesPendingForNextTransaction(t *testing.T) {

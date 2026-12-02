@@ -220,15 +220,27 @@ func (tx *StoreTx) SaveToken(key string, tokens *TokenSet, opts SaveOptions) (Sa
 		return SaveResult{}, err
 	}
 	if state.suspended() && !opts.ProbeWhileSuspended {
-		return saveTokenToFallback(key, tokens, path, pathErr, state)
+		result, err := saveTokenToFallback(key, tokens, path, pathErr, state)
+		if err != nil {
+			return result, err
+		}
+		// The current keyring key may hold an older token, and loads read the
+		// keyring first. Retire it without calling the keyring so the file wins.
+		state.retireCurrent(key)
+		if err := saveKeyringState(state); err != nil {
+			return SaveResult{}, fmt.Errorf("retiring keyring key while suspended: %w", err)
+		}
+		return result, nil
 	}
 
 	keyState := state.forKey(key)
 	physical := physicalKey(key, keyState.Generation)
 	keyState.Pending = physical
 	if err := saveKeyringState(state); err != nil {
-		keyState.Pending = ""
-		return saveTokenToFallback(key, tokens, path, pathErr, state)
+		// Without a recorded intent we can neither call the keyring nor retire
+		// its current key, and a fallback write would be shadowed by any older
+		// keyring entry. Fail instead of reporting a save that won't load.
+		return SaveResult{}, fmt.Errorf("recording keyring intent: %w", err)
 	}
 
 	setErr := keyringSet(keyringService, physical, string(data))
